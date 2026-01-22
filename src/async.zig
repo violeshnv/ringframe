@@ -55,31 +55,30 @@ pub fn UnionEnum(types: []const type) type {
 pub const Result = union(enum) {
     pub const empty: Result = .{ .ok = 0 };
     err: std.os.linux.E,
-    ok: std.math.IntFittingRange(0, std.math.maxInt(@FieldType(std.os.linux.io_uring_cqe, "res"))),
+    ok: @FieldType(std.os.linux.io_uring_cqe, "res"),
     fn fromCqe(cqe: std.os.linux.io_uring_cqe) Result {
         if (cqe.err() != .SUCCESS) return .{ .err = cqe.err() };
         assert(cqe.res >= 0);
-        return .{ .ok = @intCast(cqe.res) };
+        // Negative values <= -4096 are valid results
+        return .{ .ok = cqe.res };
     }
 };
 
 /// Single thread
 /// TODO io_uring_prep_provide_buffers
 pub fn Async(types: []const type) type {
-    if (outer: for (types, 0..) |T, i| {
+    for (types, 0..) |T, i| {
         for (types[0..i]) |U| {
-            if (T == U) break :outer true;
+            if (T == U) {
+                @compileError(std.fmt.comptimePrint("duplicated types in Async: {} and {}", .{ T, U }));
+            }
+            if (std.mem.eql(u8, @typeName(T), @typeName(U))) {
+                @compileError(std.fmt.comptimePrint(
+                    "duplicated types in Async: {} named {s} and {} named {s}",
+                    .{ T, @typeName(T), U, @typeName(U) },
+                ));
+            }
         }
-    } else false) {
-        @compileError("duplicated types in Async");
-    }
-
-    if (outer: for (types, 0..) |T, i| {
-        for (types[0..i]) |U| {
-            if (std.mem.eql(u8, @typeName(T), @typeName(U))) break :outer true;
-        }
-    } else false) {
-        @compileError("duplicated type names in Async, this probably means some design problem");
     }
 
     return struct {
@@ -99,7 +98,7 @@ pub fn Async(types: []const type) type {
         };
 
         fn TypedUserData(T: type) type {
-            assert(comptime std.mem.indexOfScalar(type, types, T) != null);
+            assert(comptime std.mem.containsAtLeastScalar(type, types, 1, T));
             return struct {
                 const Typed = @This();
 
@@ -131,7 +130,7 @@ pub fn Async(types: []const type) type {
                     a: *A,
 
                     /// This is a helper function to produce UserData with same data
-                    /// TODO it's not like a helper for now: can be merged with Async.create() and
+                    /// TODO it'sot like a helper for now: can be merged with Async.create() and
                     /// TODO make a new function
                     ///
                     /// Points when control flow return from user to aysnc manager:
@@ -170,6 +169,13 @@ pub fn Async(types: []const type) type {
                     // pub fn maxHookFanOutCount(self: Frame) u32 {
                     //     // TODO
                     // }
+
+                    /// RefCount determintes the lifetime of data.  You could check this before return
+                    /// to avoid freeing data beforehand or free at where you want
+                    pub fn dataRefCount(self: *Frame) u32 {
+                        const typed: *Typed = @fieldParentPtr("frame", self);
+                        return typed.ref.count;
+                    }
                 };
 
                 const Ref = struct {
@@ -252,6 +258,7 @@ pub fn Async(types: []const type) type {
             self.requests.deinit(self.gpa);
         }
 
+        // TODO remove this
         fn addRequests(self: *A, sqe: *std.os.linux.io_uring_sqe, user_data: *UserData) void {
             self.requests.append(self.gpa, .{ .sqe = sqe, .user_data = @intFromPtr(user_data) }) catch unreachable;
         }
@@ -263,7 +270,7 @@ pub fn Async(types: []const type) type {
         pub fn create(
             self: *A,
             data: anytype,
-            init_state: TypedUserData(@TypeOf(data)).Frame.State,
+            init_state: TypedFrame(@TypeOf(data)).State,
             init_result: Result,
         ) Allocator.Error!void {
             const T = @TypeOf(data);
@@ -364,4 +371,45 @@ pub fn Async(types: []const type) type {
             };
         }
     };
+}
+
+test "basic IO" {
+    // This test can be used as usage reference
+    // pipe() / pipe2()
+    // eventfd()
+    // socketpair(AF_UNIX)
+    // memfd_create()
+    // temp files
+}
+
+test "one hook == one data ref increase and one return == one decrease " {
+    // TODO expose ref count API to allow some lifetime manipulation, but be careful don't over-exposed
+}
+
+test "IO failures don't crash Async" {
+    // TODO API for early quit, safely discard in-flight requests
+}
+
+test "IoUring lib errors are handled" {
+    // TODO handle errors about ring itself properly
+}
+
+test "single async read completes and frees state" {
+    // 1. setup ring
+    // 2. create pipe
+    // 3. submit async read
+    // 4. write to pipe
+    // 5. drive event loop
+    // 6. assert:
+    //    - continuation executed
+    //    - ref.count == 0
+}
+
+test "tasks across rings" {
+    // As I mentioned in Async.create(), you can designate tasks to another ring.
+    // So, although it's single-thread designed async, it can be used in
+    // one-ring-per-thread multithread environment.  Since all you need in async
+    // is UserData, you can solve data race by implementing a lock-free queue of
+    // UserData.
+    // TODO provide some APIs to make this easier for user
 }
