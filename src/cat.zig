@@ -14,7 +14,7 @@ pub const Async = @import("async.zig").Async(&.{ Connect, CatServer });
 const Result = @import("async.zig").Result;
 
 const Connect = struct {
-    const F = Async.TypedFrame(Connect);
+    const H = Async.Typed(Connect).Handle;
 
     gpa: Allocator,
 
@@ -24,11 +24,16 @@ const Connect = struct {
     file_fd: linux.fd_t = -1,
     file_buf: []u8 = &.{},
 
-    fn recv(self: *Connect, res: Result, f: *F) void {
-        std.log.debug("start recv()", .{});
+    fn deinit(self: *Connect) void {
+        // Better close file_fd and free buf
+        _ = linux.close(self.socket_fd);
+    }
+
+    fn recv(self: *Connect, h: *H, r: Result) void {
+        std.log.debug("start recv() with {f}", .{r});
         if (self.file_buf.len != 0) self.gpa.free(self.file_buf);
 
-        switch (res) {
+        switch (r.result) {
             .err => |err| {
                 std.log.err("error in recv(): {t}\n", .{err});
                 // Be careful of returning without hook(), that means you are
@@ -39,19 +44,34 @@ const Connect = struct {
             .ok => {},
         }
 
-        f.hook(read).prep_recv(self.socket_fd, &self.sock_buf, 0);
+        {
+            const s = h.hook(read) catch unreachable;
+            s.prep_recv(self.socket_fd, &self.sock_buf, 0);
+            s.flags |= linux.IOSQE_IO_LINK;
+        }
+
+        {
+            // Quit if haven't get any data in 10 seconds
+            const s = h.hook(H.nop) catch unreachable;
+            s.prep_link_timeout(&.{ .sec = 10, .nsec = 0 }, 0);
+        }
     }
 
-    fn read(self: *Connect, res: Result, f: *F) void {
-        std.log.debug("start read()", .{});
-        const len: usize = switch (res) {
+    fn read(self: *Connect, h: *H, r: Result) void {
+        std.log.debug("start read() with {f}", .{r});
+        const len: usize = switch (r.result) {
             .err => |err| {
                 std.log.err("error in read(): {t}\n", .{err});
                 return;
             },
             .ok => |len| @intCast(len),
         };
-        assert(len < self.sock_buf.len - 1);
+
+        if (len > self.sock_buf.len - 1) {
+            std.log.err("filename too long ({}): {s}\n", .{ len, self.sock_buf });
+            return;
+        }
+
         self.sock_buf[len] = 0;
         const filename = self.sock_buf[0..len :0];
         std.log.info("try to get file: {s}", .{filename});
@@ -64,6 +84,7 @@ const Connect = struct {
             }
             break :blk @intCast(ret);
         };
+
         self.file_buf = blk: {
             var stat: linux.Stat = undefined;
             const ret = linux.fstat(self.file_fd, &stat);
@@ -74,43 +95,62 @@ const Connect = struct {
         };
         errdefer self.gpa.free(self.file_buf);
 
-        f.hook(send).prep_read(self.file_fd, self.file_buf, 0);
+        {
+            const s = h.hook(send) catch unreachable;
+            s.prep_read(self.file_fd, self.file_buf, 0);
+        }
     }
 
-    fn send(self: *Connect, res: Result, f: *F) void {
+    fn send(self: *Connect, h: *H, r: Result) void {
         std.log.debug("start send", .{});
         assert(self.file_fd > 0);
-        f.hook(F.noop).prep_close(self.file_fd);
+        {
+            const s = h.hook(H.nop) catch unreachable;
+            s.prep_close(self.file_fd);
+        }
+
         self.file_fd = -1;
 
-        const len: usize = switch (res) {
+        const len: usize = switch (r.result) {
             .err => |err| {
                 std.log.err("error in send(): {t}\n", .{err});
+                self.gpa.free(self.file_buf);
                 return;
             },
             .ok => |len| @intCast(len),
         };
         assert(len == self.file_buf.len);
 
-        f.hook(recv).prep_send(self.socket_fd, self.file_buf, 0);
+        {
+            const s = h.hook(recv) catch unreachable;
+            s.prep_send(self.socket_fd, self.file_buf, 0);
+        }
     }
 };
 
 pub const CatServer = struct {
-    const F = Async.TypedFrame(CatServer);
+    const H = Async.Typed(CatServer).Handle;
+
+    gpa: Allocator,
 
     socket_fd: linux.fd_t,
     in: linux.sockaddr.in,
 
-    pub fn init() CatServer {
+    pub fn deinit(self: *CatServer) void {
+        _ = linux.close(self.socket_fd);
+        std.log.info("cat server closed", .{});
+    }
+
+    pub fn init(allocator: Allocator, port: u16) CatServer {
         const fd: linux.fd_t = blk: {
             const ret: isize = @bitCast(linux.socket(linux.AF.INET, linux.SOCK.STREAM, 0));
             assert(ret >= 0);
             break :blk @intCast(ret);
         };
         var result = CatServer{
+            .gpa = allocator,
             .socket_fd = fd,
-            .in = (std.net.Ip4Address.parse("0.0.0.0", 54321) catch unreachable).sa,
+            .in = (std.net.Ip4Address.parse("0.0.0.0", port) catch unreachable).sa,
         };
 
         {
@@ -123,31 +163,33 @@ pub const CatServer = struct {
             assert(ret >= 0);
         }
 
+        std.log.info("listening at port {}", .{port});
+
         return result;
     }
 
-    pub fn deinit(self: *CatServer) void {
-        const ret: isize = @bitCast(linux.close(self.socket_fd));
-        assert(ret >= 0);
-    }
-
-    pub fn accept(self: *CatServer, res: Result, f: *F) void {
-        std.log.debug("start accept", .{});
-        _ = res;
+    pub fn accept(self: *CatServer, h: *H, r: Result) void {
+        std.log.debug("start accept() with {f}", .{r});
         var addrlen: u32 = @sizeOf(@TypeOf(self.in));
-        const sqe = f.hook(handleClient);
-        sqe.prep_accept(self.socket_fd, @ptrCast(&self.in), &addrlen, 0);
-        sqe.flags |= linux.IOSQE_IO_LINK;
-        // Quit if haven't get any connection 5 seconds
-        f.hook(F.noop).prep_link_timeout(&.{ .sec = 5, .nsec = 0 }, 0);
-        // IoUring.link
+
+        {
+            const s = h.hook(handleClient) catch unreachable;
+            s.prep_accept(self.socket_fd, @ptrCast(&self.in), &addrlen, 0);
+            s.flags |= linux.IOSQE_IO_LINK;
+        }
+
+        {
+            // Quit if haven't get any connection in 60 seconds
+            const s = h.hook(H.nop) catch unreachable;
+            s.prep_link_timeout(&.{ .sec = 60, .nsec = 0 }, 0);
+        }
     }
 
     // fn quit(self: *CatServer, res: Result, f: *F) void {}
 
-    fn handleClient(self: *CatServer, res: Result, f: *F) void {
-        std.log.debug("start handleClient", .{});
-        const client_fd: linux.fd_t = switch (res) {
+    fn handleClient(self: *CatServer, h: *H, r: Result) void {
+        std.log.debug("start handleClient() with {f}", .{r});
+        const client_fd: linux.fd_t = switch (r.result) {
             .err => |err| {
                 std.log.err("error in handleClient(): {t}\n", .{err});
                 return;
@@ -155,13 +197,14 @@ pub const CatServer = struct {
             .ok => |len| @intCast(len),
         };
 
-        f.a.create(
-            Connect{ .gpa = f.a.gpa, .socket_fd = client_fd },
-            .{ .next = Connect.recv },
-            .empty,
-        ) catch unreachable;
+        const task = Async.Typed(Connect).Task.init(
+            .{ .gpa = self.gpa, .socket_fd = client_fd },
+            .{ .receiver = Connect.recv },
+            .zero,
+            Connect.deinit,
+        );
+        task.startOnArbitraryAsync(h.a) catch unreachable;
 
-        // handleClient() don't produce IO itself and it can hand control flow to accept()
-        self.accept(.empty, f);
+        self.accept(h, .zero);
     }
 };
